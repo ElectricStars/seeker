@@ -3,6 +3,7 @@
 
 //! The egui desktop interface.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -209,9 +210,21 @@ enum ExportKind {
     Text,
 }
 
+/// Adds `hit` to the results list unless an entry for the same path is
+/// already there. Returns true if it was added.
+fn add_result(results: &mut Vec<FileHit>, seen: &mut HashSet<PathBuf>, hit: FileHit) -> bool {
+    if !seen.insert(search::duplicate_key(&hit.path)) {
+        return false;
+    }
+    results.push(hit);
+    true
+}
+
 pub struct SeekerApp {
     form: Form,
     results: Vec<FileHit>,
+    /// Keys of the entries already in `results`, to skip duplicates.
+    seen_results: HashSet<PathBuf>,
     /// Arrival order, so "unsorted" can be restored.
     sort: (SortCol, bool),
     needs_sort: bool,
@@ -265,6 +278,7 @@ impl SeekerApp {
         Self {
             form,
             results: Vec::new(),
+            seen_results: HashSet::new(),
             sort: (SortCol::Found, true),
             needs_sort: false,
             selected: None,
@@ -400,6 +414,7 @@ impl SeekerApp {
         }) {
             Ok(h) => {
                 self.results.clear();
+                self.seen_results.clear();
                 self.errors.clear();
                 self.selected = None;
                 self.current_hit = 0;
@@ -424,8 +439,10 @@ impl SeekerApp {
         for ev in h.rx.try_iter().take(20_000) {
             match ev {
                 Event::Hit(hit) => {
-                    self.results.push(*hit);
-                    self.needs_sort = true;
+                    // Check for a duplicate before adding the entry to the list.
+                    if add_result(&mut self.results, &mut self.seen_results, *hit) {
+                        self.needs_sort = true;
+                    }
                 }
                 Event::Error(e) => {
                     if self.errors.len() < MAX_ERRORS_KEPT {
@@ -1732,6 +1749,55 @@ pub fn run(args: Args) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn hit(path: &str) -> FileHit {
+        FileHit {
+            path: PathBuf::from(path),
+            is_dir: false,
+            size: 0,
+            modified: None,
+            hits: 0,
+            hit_lines: 0,
+            lines: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn results_list_skips_duplicates() {
+        let mut results = Vec::new();
+        let mut seen = HashSet::new();
+        assert!(add_result(&mut results, &mut seen, hit("/home/user/a.txt")));
+        assert!(add_result(&mut results, &mut seen, hit("/home/user/b.txt")));
+        // Same entry again, also when spelled differently.
+        assert!(!add_result(
+            &mut results,
+            &mut seen,
+            hit("/home/user/a.txt")
+        ));
+        assert!(!add_result(
+            &mut results,
+            &mut seen,
+            hit("/home/user/./a.txt")
+        ));
+        assert!(!add_result(
+            &mut results,
+            &mut seen,
+            hit("/home/user/sub/../a.txt")
+        ));
+        assert!(!add_result(
+            &mut results,
+            &mut seen,
+            hit("//home/user/b.txt")
+        ));
+        assert_eq!(
+            results.iter().map(|h| h.path.clone()).collect::<Vec<_>>(),
+            [
+                PathBuf::from("/home/user/a.txt"),
+                PathBuf::from("/home/user/b.txt")
+            ]
+        );
+    }
+
     #[test]
     fn quoting() {
         assert_eq!(shell_quote("/home/a/b"), "/home/a/b");

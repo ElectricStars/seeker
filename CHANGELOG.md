@@ -3,6 +3,18 @@
 All notable changes to Seeker are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and versions follow [SemVer](https://semver.org/).
 
+## [0.1.3] - 2026-12-26
+
+### Fixed
+- Duplicate entries in the found list. When the "Look in" folders overlap or repeat
+  (for example `/home` and `/home/user`, the same folder listed twice, or the same
+  folder written in different ways such as with a trailing `/` or `..`), each file
+  or folder was listed once per folder it was found through. Before an entry is
+  added to the list, Seeker now checks whether it is already there and skips it if
+  so. The "found" and "hits" counts in the status bar and the `--cli` output no
+  longer count such entries twice either. A symbolic link and the file or folder it
+  points to are different paths and are still listed separately.
+
 ## [0.1.2] - 2026-11-17
 
 ### Added

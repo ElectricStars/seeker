@@ -7,9 +7,11 @@
 //! This module has no GUI dependencies so it can be unit-tested and reused
 //! by the CLI mode.
 
+use std::collections::HashSet;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -602,6 +604,37 @@ fn prepare(
     Ok((name, content, excludes, wb))
 }
 
+/// Key used to decide whether two results are the same entry.
+///
+/// The path is made absolute and `.` / `..` are resolved lexically, so
+/// `/a/b`, `/a/./b/`, `//a/b`, `a/b` (relative to `/a`) and `/a/c/../b` all
+/// give the same key. Symbolic links are *not* followed: a symlink and its
+/// target are different paths and stay separate entries.
+pub fn duplicate_key(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    };
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // `pop` does nothing at the root, and `/..` is `/`.
+                if !out.pop() && !abs.has_root() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Runs a search on the current thread, calling `on_event` for every hit and
 /// error (from several worker threads). Returns final statistics.
 pub fn run(
@@ -635,6 +668,11 @@ pub fn run(
     let on_event = &on_event;
     let name_filter = &name_filter;
     let content = content.as_ref();
+    // Paths already reported. Overlapping or repeated "Look in" folders (for
+    // example `/home` and `/home/user`, or the same folder twice) make the
+    // walker visit the same entry more than once; report it only the first time.
+    let seen: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
+    let seen = &seen;
 
     wb.build_parallel().run(|| {
         let mut searcher = build_searcher(opts);
@@ -730,6 +768,14 @@ pub fn run(
                         return WalkState::Continue;
                     }
                 }
+            }
+            // Don't report an entry that is already in the results.
+            if !seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(duplicate_key(path))
+            {
+                return WalkState::Continue;
             }
             progress.files_matched.fetch_add(1, Ordering::Relaxed);
             progress.total_hits.fetch_add(hit.hits, Ordering::Relaxed);
@@ -1365,5 +1411,112 @@ mod tests {
         assert_eq!(t, "abc");
         let long = vec![b'x'; MAX_LINE_LEN + 50];
         assert!(line_text(&long).chars().count() <= MAX_LINE_LEN + 1);
+    }
+
+    #[test]
+    fn duplicate_keys_normalize_paths() {
+        let k = duplicate_key(Path::new("/tmp/a/b.txt"));
+        for p in [
+            "//tmp/a/b.txt",
+            "/tmp//a/b.txt/",
+            "/tmp/./a/b.txt",
+            "/tmp/x/../a/b.txt",
+        ] {
+            assert_eq!(duplicate_key(Path::new(p)), k, "{p}");
+        }
+        assert_ne!(duplicate_key(Path::new("/tmp/a/c.txt")), k);
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(duplicate_key(Path::new("rel.txt")), cwd.join("rel.txt"));
+        assert_eq!(duplicate_key(Path::new("/")), PathBuf::from("/"));
+        assert_eq!(duplicate_key(Path::new("/..")), PathBuf::from("/"));
+    }
+
+    fn collect_paths(o: &SearchOptions) -> (Vec<PathBuf>, Stats) {
+        let (h, s) = search(o);
+        (h.into_iter().map(|h| h.path).collect(), s)
+    }
+
+    fn assert_no_duplicates(paths: &[PathBuf]) {
+        let keys: HashSet<PathBuf> = paths.iter().map(|p| duplicate_key(p)).collect();
+        assert_eq!(keys.len(), paths.len(), "duplicates in {paths:?}");
+    }
+
+    #[test]
+    fn repeated_root_lists_each_entry_once() {
+        let d = fixture();
+        let (single, s1) = collect_paths(&opts(d.path()));
+        let mut o = opts(d.path());
+        o.roots.push(d.path().to_path_buf());
+        let (twice, s2) = collect_paths(&o);
+        assert_no_duplicates(&twice);
+        assert_eq!(twice.len(), single.len());
+        assert_eq!(s2.files_matched, s1.files_matched);
+    }
+
+    #[test]
+    fn overlapping_roots_list_each_entry_once() {
+        let d = fixture();
+        let (single, _) = collect_paths(&opts(d.path()));
+        let mut o = opts(d.path());
+        o.roots.push(d.path().join("src"));
+        o.roots.push(d.path().join("src/nested"));
+        let (nested, stats) = collect_paths(&o);
+        assert_no_duplicates(&nested);
+        assert_eq!(nested.len(), single.len());
+        assert_eq!(stats.files_matched as usize, single.len());
+    }
+
+    #[test]
+    fn roots_spelled_differently_list_each_entry_once() {
+        let d = fixture();
+        let (single, _) = collect_paths(&opts(d.path()));
+        let mut o = opts(d.path());
+        let mut slash = d.path().as_os_str().to_owned();
+        slash.push("/");
+        o.roots.push(PathBuf::from(slash));
+        o.roots.push(d.path().join("."));
+        o.roots.push(d.path().join("src/.."));
+        let (v, _) = collect_paths(&o);
+        assert_no_duplicates(&v);
+        assert_eq!(v.len(), single.len());
+    }
+
+    #[test]
+    fn file_given_as_root_and_found_in_folder_listed_once() {
+        let d = fixture();
+        let mut o = opts(d.path());
+        o.roots.push(d.path().join("notes.txt"));
+        let (v, _) = collect_paths(&o);
+        assert_no_duplicates(&v);
+        assert_eq!(
+            v.iter()
+                .filter(|p| p.file_name().is_some_and(|n| n == "notes.txt"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn overlapping_roots_content_search_counts_hits_once() {
+        let d = fixture();
+        let mut o = opts(d.path());
+        o.content = "hello".into();
+        let (_, s1) = collect_paths(&o);
+        o.roots.push(d.path().join("src"));
+        let (v, s2) = collect_paths(&o);
+        assert_no_duplicates(&v);
+        assert_eq!(s2.files_matched, s1.files_matched);
+        assert_eq!(s2.total_hits, s1.total_hits);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_target_stay_separate_entries() {
+        let d = fixture();
+        std::os::unix::fs::symlink(d.path().join("notes.txt"), d.path().join("notes_link.txt"))
+            .unwrap();
+        let (v, _) = collect_paths(&opts(d.path()));
+        assert!(v.iter().any(|p| p.ends_with("notes_link.txt")));
+        assert!(v.iter().any(|p| p.ends_with("notes.txt")));
     }
 }
